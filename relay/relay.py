@@ -556,6 +556,15 @@ class TgUnavailable(TgError):
     """現在送不進 Telegram（斷線、伺服器出錯、一直被限流、bot 不在群組裡）：不是這則訊息的問題，晚點再送就好。"""
 
 
+class TgLocked(TgUnavailable):
+    """群組裡有外人：聊天內容先不送，等他離開。"""
+
+
+def no_token(text):
+    """aiohttp 的錯誤訊息有時會帶整個網址，裡面就有 bot token：不能出現在紀錄或聊天裡。"""
+    return text.replace(TG_TOKEN, "<token>")
+
+
 def is_outage(e):
     """是不是斷線：Telegram 或 Synapse 連不上、暫時出錯。這種失敗要留著重送，不能丟掉。"""
     if isinstance(e, MatrixError):
@@ -568,11 +577,14 @@ class Telegram:
         self.http = session
         self.base = f"{TG_API_URL}/bot{TG_TOKEN}"
 
-    async def call(self, method, params=None, files=None, timeout=60, retries=6):
+    async def call(self, method, params=None, files=None, timeout=60, retries=6, guard=None):
         """呼叫 Bot API。被限流會照它說的時間等；網路斷線或 Telegram 5xx 會重試（間隔 1, 2, 4… 秒）。
-        一直不行就丟出 TgUnavailable；其他的 TgError 是請求本身有問題，重送也不會成功。"""
+        一直不行就丟出 TgUnavailable；其他的 TgError 是請求本身有問題，重送也不會成功。
+        guard：每次要送之前都先呼叫，丟出例外就不送（等限流或重試的時候，可能剛好有外人加入群組）。"""
         delay, failed, limited = 1, 0, 0
         while True:
+            if guard:
+                guard()
             if files:
                 form = aiohttp.FormData()
                 for k, v in (params or {}).items():
@@ -589,7 +601,7 @@ class Telegram:
                     status = r.status
                     body = await r.json(content_type=None) or {}
             except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
-                error = f"{type(e).__name__}: {e}"
+                error = no_token(f"{type(e).__name__}: {e}")
             else:
                 if body.get("ok"):
                     return body["result"]
@@ -615,9 +627,15 @@ class Telegram:
     async def download(self, file_id):
         info = await self.call("getFile", {"file_id": file_id})
         url = f"{TG_API_URL}/file/bot{TG_TOKEN}/{info['file_path']}"
-        async with self.http.get(url, timeout=aiohttp.ClientTimeout(total=300)) as r:
-            r.raise_for_status()
-            return await r.read()
+        try:
+            async with self.http.get(url, timeout=aiohttp.ClientTimeout(total=300)) as r:
+                if r.status < 400:
+                    return await r.read()
+                error = f"HTTP {r.status}"
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            error = no_token(str(e)) or type(e).__name__  # 逾時的錯誤沒有文字
+        # 在 except 外面丟，紀錄才不會把原本的錯誤（網址裡有 bot token）一起印出來
+        raise TgError(f"Telegram 檔案下載失敗（{error}），請再傳一次")
 
 
 # ───────────────────────────── 轉發邏輯 ─────────────────────────────
@@ -707,7 +725,12 @@ class Relay:
                                                "text": "🔓 群組只剩你和 bot，已恢復轉發。"})
             if self.store.deferred_count():
                 # 管理主題（登入過程）馬上補送；聊天訊息照通知時段規則
-                await self.flush_deferred(bot_only=self.holding())
+                self.flush_in_background(bot_only=self.holding())
+
+    def stop_if_locked(self):
+        """聊天內容每次要送之前都看一下：群組裡有外人就不送（丟出 TgLocked），留在佇列等他離開。"""
+        if self.locked:
+            raise TgLocked("群組裡有外人")
 
     async def member_guard_loop(self):
         while True:
@@ -771,7 +794,8 @@ class Relay:
                 return r["topic_id"]
             if r["topic_id"] and not recreate:
                 return r["topic_id"]
-            res = await self.tg.call("createForumTopic", {"chat_id": TG_CHAT_ID, "name": r["title"] or "⚪ (未命名)"})
+            res = await self.tg.call("createForumTopic", {"chat_id": TG_CHAT_ID, "name": r["title"] or "⚪ (未命名)"},
+                                     guard=None if r["is_bot"] else self.stop_if_locked)
             r["topic_id"] = res["message_thread_id"]
             self.store.save_room(r)
             log.info("建立主題 %s -> %s", r["title"], r["room_id"])
@@ -788,8 +812,9 @@ class Relay:
             })
         return r["topic_id"]
 
-    async def tg_send(self, r, method, params, files=None):
-        """送到聊天室對應的主題；主題被刪掉的話自動重建。通知時段以外靜音送達。"""
+    async def tg_send(self, r, method, params, files=None, private=True):
+        """送到聊天室對應的主題；主題被刪掉的話自動重建。通知時段以外靜音送達。
+        private：是聊天內容，群組裡有外人就不送（丟出 TgLocked）。"""
         if self.replaying or ("disable_notification" not in params and self.quiet()):
             params = {**params, "disable_notification": True}
         for attempt in range(2):
@@ -797,7 +822,8 @@ class Relay:
             try:
                 return await self.tg.call(method, {"chat_id": TG_CHAT_ID, "message_thread_id": topic, **params},
                                           files=files, timeout=300 if files else 60,
-                                          retries=2 if self.replaying else 6)  # 補送的留在佇列裡，下一輪再試就好
+                                          retries=2 if self.replaying else 6,  # 補送的留在佇列裡，下一輪再試就好
+                                          guard=self.stop_if_locked if private else None)
             except TgError as e:
                 err = str(e).lower()
                 if attempt == 0 and ("thread not found" in err or "topic_deleted" in err):
@@ -1148,7 +1174,7 @@ class Relay:
 
     async def flush_deferred(self, bot_only=False, room_id=None, due_only=False):
         """把排隊的訊息照順序補送（每則都靜音），最後發一則摘要。
-        斷線就停下來，沒送完的留在佇列裡，連上後 deferred_loop 會從那一則接著送。
+        斷線或有外人加入群組就停下來，沒送完的留在佇列裡，恢復後 deferred_loop 會從那一則接著送。
         bot_only：只補送管理主題的。room_id：只補送這個聊天的（你在它的主題回覆時），不發摘要。
         due_only：只補送早就該送、只是當時斷線的（靜音時段用）。"""
         which = (bot_only, room_id, due_only)
@@ -1163,6 +1189,10 @@ class Relay:
                     seq, rid, ev, due = item
                     try:
                         await self.on_matrix_event(rid, ev, replay=True)
+                    except TgLocked:
+                        self.keep_unsent(which)
+                        log.info("群組裡有外人，停止補送，還有 %d 則先留著", self.store.deferred_count())
+                        return
                     except Exception as e:  # noqa: BLE001
                         if is_outage(e) and not await self.give_up(seq, rid):
                             self.offline = True
@@ -1179,11 +1209,11 @@ class Relay:
                         self.flushed_quiet = self.flushed_quiet or not due
             finally:
                 self.replaying = False
-            if report and self.flushed:
+            if report and self.flushed and not self.locked:
                 await self.send_flush_summary()
 
     def keep_unsent(self, which):
-        """這次該補送的還沒送完：改成連上就送，不然遇到靜音時段又要再等一天。"""
+        """這次該補送的還沒送完：改成連上（或外人離開）就送，不然遇到靜音時段又要再等一天。"""
         if self.store.mark_due(*which):
             self.flushed_quiet = True
 
@@ -1234,10 +1264,14 @@ class Relay:
             log.warning("補送的摘要送不出去：%s", e)
         self.flushed, self.flushed_quiet = {}, False
 
+    def flush_in_background(self, **which):
+        """在背景補送，不卡住 Telegram 的更新：這樣有人加入群組才能馬上發現、停下來。"""
+        self.flush_task = asyncio.create_task(self.flush_deferred(**which))
+
     def flush_soon(self):
         """在背景補送。已經有一個在跑就不用再開，它會把後來排進來的也一起送完。"""
         if not self.flush_task or self.flush_task.done():
-            self.flush_task = asyncio.create_task(self.flush_deferred(due_only=self.holding()))
+            self.flush_in_background(due_only=self.holding())
 
     async def deferred_loop(self):
         """通知時段一到（或快到了），自動補送。斷線時留下的，連上就補送，靜音時段也一樣（靜音送達）。"""
@@ -1265,14 +1299,14 @@ class Relay:
                                       + "，不過現在不在通知時段，訊息還是會先存著。想看就輸入 /inbox")
             else:
                 await self.reply(msg, "🔔 已恢復通知" + ("" if was else "（本來就沒有靜音）"))
-                await self.flush_deferred()
+                self.flush_in_background()
         elif cmd in (["/off"], ["/on"]):
             await self.handle_holiday(msg, cmd[0], text.split()[1:])
         elif cmd == ["/inbox"]:
             if not self.store.deferred_count():
                 await self.reply(msg, "📭 目前沒有累積的訊息")
             else:
-                await self.flush_deferred()
+                self.flush_in_background()
         else:
             return False
         return True
@@ -1388,7 +1422,7 @@ class Relay:
             text = (f"📅 已取消放假：{self.fmt_days(removed)}" if removed else "這些日子本來就沒有設定放假")
         await self.reply(msg, text)
         if not self.holding() and self.store.deferred_count():
-            await self.flush_deferred()  # 例如取消今天的假，而且現在在通知時段內
+            self.flush_in_background()  # 例如取消今天的假，而且現在在通知時段內
 
     async def send_login_report(self, title):
         if self.locked:
@@ -1506,6 +1540,10 @@ class Relay:
         except Exception as e:  # noqa: BLE001
             if replay or not is_outage(e):
                 raise
+            if isinstance(e, TgLocked):  # 正要送的時候有外人加入：跟之後的訊息一樣先存著
+                self.store.add_deferred(room_id, ev)
+                log.info("群組裡有外人，先存著 %s", ev.get("event_id"))
+                return
             self.offline = True
             # 已經在送 Telegram 的就是該送的；還沒走到那一步的，照靜音時段的規則
             self.store.add_deferred(room_id, ev, isinstance(e, TgUnavailable) or self.due_now(self.store.room(room_id)))
@@ -1833,7 +1871,8 @@ class Relay:
             self.secret_prompt.discard(r["room_id"])
             try:
                 await self.tg.call("deleteMessage", {"chat_id": TG_CHAT_ID, "message_id": msg["message_id"]})
-                await self.tg_send(r, "sendMessage", {"text": "🔒 已送出，並從 Telegram 刪除剛剛那則含密碼 / cookie 的訊息"})
+                await self.tg_send(r, "sendMessage", {"text": "🔒 已送出，並從 Telegram 刪除剛剛那則含密碼 / cookie 的訊息"},
+                                   private=False)
             except TgError as e:
                 await self.reply(msg, f"⚠️ 無法自動刪除這則訊息，請手動刪除：{e}")
         if behind:
