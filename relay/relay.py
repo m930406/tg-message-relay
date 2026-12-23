@@ -42,6 +42,7 @@ APPROVE_PLATFORMS = [b for b in re.split(r"[\s,]+", os.environ.get("APPROVE_NEW_
 # Discord 一律只轉發你挑的頻道（加入一個伺服器就會有一堆頻道）
 APPROVE_PLATFORMS += [] if "discord" in APPROVE_PLATFORMS else ["discord"]
 PENDING_KEEP = 20  # 等你決定期間，每個聊天最多先保留幾則訊息
+GIVE_UP_ROUNDS = 5  # 沒有斷線、卻只有某一則一直送不出去：補送這麼多輪都失敗就跳過它，免得後面的全部卡住
 # 這些平台的「訊息請求」先不轉發（IG：你沒追蹤的人傳來的私訊會被 IG 放進訊息請求）。
 # 在 App 裡接受請求後才開始轉，接受前收到的最近幾則會補送。留空 = 訊息請求也照常轉發
 HOLD_REQUEST_PLATFORMS = [b for b in re.split(r"[\s,]+", os.environ.get("HOLD_MESSAGE_REQUESTS", "ig"))
@@ -303,16 +304,24 @@ class Store:
             CREATE TABLE IF NOT EXISTS deferred (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 room_id TEXT,
-                event TEXT
+                event TEXT,
+                due INTEGER DEFAULT 0
             );
         """)
         cols = [c[1] for c in self.db.execute("PRAGMA table_info(rooms)")]
         if "approved" not in cols:  # 舊版資料庫：既有的聊天都算已接收
             self.db.execute("ALTER TABLE rooms ADD COLUMN approved INTEGER DEFAULT 1")
+        cols = [c[1] for c in self.db.execute("PRAGMA table_info(deferred)")]
+        if "due" not in cols:  # 舊版資料庫：已經在排隊的照舊等通知時段
+            self.db.execute("ALTER TABLE deferred ADD COLUMN due INTEGER DEFAULT 0")
         self.db.commit()
 
-    def add_deferred(self, room_id, ev):
-        self.db.execute("INSERT INTO deferred (room_id, event) VALUES (?, ?)", (room_id, json.dumps(ev)))
+    def add_deferred(self, room_id, ev, due=False):
+        """due：現在就該送的（只是斷線，或前面還有訊息在排隊），能送就送，不用等通知時段。"""
+        if due:  # 同一個聊天排在前面的也一起送，順序才不會亂
+            self.mark_due(room_id=room_id)
+        self.db.execute("INSERT INTO deferred (room_id, event, due) VALUES (?, ?, ?)",
+                        (room_id, json.dumps(ev), int(due)))
         self.db.commit()
 
     def deferred_count(self):
@@ -321,16 +330,26 @@ class Store:
     def room_deferred_count(self, room_id):
         return self.db.execute("SELECT COUNT(*) FROM deferred WHERE room_id=?", (room_id,)).fetchone()[0]
 
-    def next_deferred(self, bot_only=False, room_id=None):
+    @staticmethod
+    def deferred_filter(bot_only, room_id, due_only):
         if room_id:
-            row = self.db.execute("SELECT seq, room_id, event FROM deferred WHERE room_id=? ORDER BY seq LIMIT 1",
-                                  (room_id,)).fetchone()
-        else:
-            row = self.db.execute(
-                "SELECT seq, room_id, event FROM deferred ORDER BY seq LIMIT 1" if not bot_only else
-                "SELECT d.seq, d.room_id, d.event FROM deferred d JOIN rooms r ON r.room_id = d.room_id"
-                " WHERE r.is_bot = 1 ORDER BY d.seq LIMIT 1").fetchone()
-        return (row[0], row[1], json.loads(row[2])) if row else None
+            return "room_id=?", (room_id,)
+        if bot_only:
+            return "room_id IN (SELECT room_id FROM rooms WHERE is_bot=1)", ()
+        return "due=1" if due_only else "1=1", ()
+
+    def next_deferred(self, bot_only=False, room_id=None, due_only=False):
+        where, args = self.deferred_filter(bot_only, room_id, due_only)
+        row = self.db.execute(f"SELECT seq, room_id, event, due FROM deferred WHERE {where} ORDER BY seq LIMIT 1",
+                              args).fetchone()
+        return (row[0], row[1], json.loads(row[2]), row[3]) if row else None
+
+    def mark_due(self, bot_only=False, room_id=None, due_only=False):
+        """這次該補送、但斷線沒送完的，改成能送就送。回傳改了幾則。"""
+        where, args = self.deferred_filter(bot_only, room_id, due_only)
+        changed = self.db.execute(f"UPDATE deferred SET due=1 WHERE due=0 AND {where}", args).rowcount
+        self.db.commit()
+        return changed
 
     def del_deferred(self, seq):
         self.db.execute("DELETE FROM deferred WHERE seq=?", (seq,))
@@ -389,6 +408,10 @@ class Store:
     def save_msg(self, tg_msg_id, room_id, event_id):
         self.db.execute("INSERT OR REPLACE INTO msgs VALUES (?, ?, ?)", (tg_msg_id, room_id, event_id))
         self.db.commit()
+
+    def sent_count(self, event_id):
+        """這則訊息已經送出幾段（太長的會拆成好幾段）。"""
+        return self.db.execute("SELECT COUNT(*) FROM msgs WHERE event_id=?", (event_id,)).fetchone()[0]
 
     def forget_msg(self, tg_msg_id):
         self.db.execute("DELETE FROM msgs WHERE tg_msg_id=?", (tg_msg_id,))
@@ -529,15 +552,27 @@ class TgError(Exception):
     pass
 
 
+class TgUnavailable(TgError):
+    """現在送不進 Telegram（斷線、伺服器出錯、一直被限流、bot 不在群組裡）：不是這則訊息的問題，晚點再送就好。"""
+
+
+def is_outage(e):
+    """是不是斷線：Telegram 或 Synapse 連不上、暫時出錯。這種失敗要留著重送，不能丟掉。"""
+    if isinstance(e, MatrixError):
+        return e.status == 401 or e.status >= 500  # 401：登入失效，sync_loop 會重新登入
+    return isinstance(e, (TgUnavailable, aiohttp.ClientError, asyncio.TimeoutError, OSError))
+
+
 class Telegram:
     def __init__(self, session):
         self.http = session
         self.base = f"{TG_API_URL}/bot{TG_TOKEN}"
 
     async def call(self, method, params=None, files=None, timeout=60, retries=6):
-        """呼叫 Bot API。被限流會等待；網路斷線或 Telegram 5xx 會重試（間隔 1, 2, 4… 秒）。"""
-        delay = 1
-        for attempt in range(retries):
+        """呼叫 Bot API。被限流會照它說的時間等；網路斷線或 Telegram 5xx 會重試（間隔 1, 2, 4… 秒）。
+        一直不行就丟出 TgUnavailable；其他的 TgError 是請求本身有問題，重送也不會成功。"""
+        delay, failed, limited = 1, 0, 0
+        while True:
             if files:
                 form = aiohttp.FormData()
                 for k, v in (params or {}).items():
@@ -552,24 +587,30 @@ class Telegram:
                 async with self.http.post(f"{self.base}/{method}", timeout=aiohttp.ClientTimeout(total=timeout),
                                           **kwargs) as r:
                     status = r.status
-                    body = await r.json(content_type=None)
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                    body = await r.json(content_type=None) or {}
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
                 error = f"{type(e).__name__}: {e}"
             else:
                 if body.get("ok"):
                     return body["result"]
                 retry_after = (body.get("parameters") or {}).get("retry_after")
                 if retry_after:
+                    limited += 1
+                    if limited > 10:
+                        raise TgUnavailable(f"{method} 一直被限流（還要等 {retry_after} 秒）")
                     await asyncio.sleep(retry_after + 1)
                     continue
-                if status < 500:
+                if status in (401, 403):
+                    raise TgUnavailable(f"{method}：{body.get('description', status)}")
+                if status < 500 and body:
                     raise TgError(body.get("description", str(body)))
                 error = f"HTTP {status}"
-            if attempt + 1 < retries:
-                log.warning("Telegram %s 失敗（%s），%d 秒後重試", method, error, delay)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 30)
-        raise TgError(f"{method} 重試 {retries} 次仍失敗：{error}")
+            failed += 1
+            if failed >= retries:
+                raise TgUnavailable(f"{method} 重試 {retries} 次仍失敗：{error}")
+            log.warning("Telegram %s 失敗（%s），%d 秒後重試", method, error, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
 
     async def download(self, file_id):
         info = await self.call("getFile", {"file_id": file_id})
@@ -584,7 +625,12 @@ class Telegram:
 class Relay:
     def __init__(self, session):
         self.flush_lock = asyncio.Lock()
+        self.flush_task = None
         self.replaying = False      # 正在補送靜音時段累積的訊息
+        self.offline = False        # 斷線中：新訊息先排隊，deferred_loop 會一直試到連上
+        self.failed_rounds = {}     # 佇列裡的 seq → 補送失敗幾輪了
+        self.flushed = {}           # 這一批補送了哪些聊天、各幾則（發摘要用；中途斷線的話，連上後接著算）
+        self.flushed_quiet = False  # 這一批裡有靜音時段累積的，不只是斷線晚到的
         self.move_lock = asyncio.Lock()   # 你的訊息一則一則照順序搬到補送的訊息後面
         self.moving = {}                  # 聊天室 → 還沒搬完的訊息數
         self.store = Store(DB_PATH)
@@ -750,7 +796,8 @@ class Relay:
             topic = await self.ensure_topic(r, recreate=attempt > 0)
             try:
                 return await self.tg.call(method, {"chat_id": TG_CHAT_ID, "message_thread_id": topic, **params},
-                                          files=files, timeout=300 if files else 60)
+                                          files=files, timeout=300 if files else 60,
+                                          retries=2 if self.replaying else 6)  # 補送的留在佇列裡，下一輪再試就好
             except TgError as e:
                 err = str(e).lower()
                 if attempt == 0 and ("thread not found" in err or "topic_deleted" in err):
@@ -1095,40 +1142,110 @@ class Relay:
         """新訊息要不要先存起來：群組有外人，或靜音時段而且還沒到提早補送的時間。"""
         return self.locked or (self.quiet() and not self.preloading())
 
-    async def flush_deferred(self, bot_only=False, room_id=None):
-        """把靜音時段累積的訊息照順序補送（每則都靜音），最後發一則摘要。
-        bot_only：只補送管理主題的。room_id：只補送這個聊天的（你在它的主題回覆時），不發摘要。"""
+    def due_now(self, r):
+        """這個聊天的新訊息現在該不該送：管理主題隨時都送，其他看靜音時段；群組有外人就都先存著。"""
+        return not self.locked and (bool(r and r["is_bot"]) or not self.holding())
+
+    async def flush_deferred(self, bot_only=False, room_id=None, due_only=False):
+        """把排隊的訊息照順序補送（每則都靜音），最後發一則摘要。
+        斷線就停下來，沒送完的留在佇列裡，連上後 deferred_loop 會從那一則接著送。
+        bot_only：只補送管理主題的。room_id：只補送這個聊天的（你在它的主題回覆時），不發摘要。
+        due_only：只補送早就該送、只是當時斷線的（靜音時段用）。"""
+        which = (bot_only, room_id, due_only)
+        report = not bot_only and not room_id
         async with self.flush_lock:
-            count, rooms = 0, set()
+            if self.offline and not await self.back_online():
+                self.keep_unsent(which)
+                return
             self.replaying = True
             try:
-                while item := self.store.next_deferred(bot_only, room_id):
-                    seq, rid, ev = item
+                while item := self.store.next_deferred(*which):
+                    seq, rid, ev, due = item
                     try:
                         await self.on_matrix_event(rid, ev, replay=True)
-                    except Exception:  # noqa: BLE001
+                    except Exception as e:  # noqa: BLE001
+                        if is_outage(e) and not await self.give_up(seq, rid):
+                            self.offline = True
+                            self.keep_unsent(which)
+                            log.warning("斷線，還有 %d 則先留著，連上後接著補送（%s: %s）",
+                                        self.store.deferred_count(), type(e).__name__, e)
+                            return
                         log.exception("補送訊息失敗 %s %s", rid, ev.get("event_id"))
                     self.store.del_deferred(seq)
+                    self.failed_rounds.pop(seq, None)
                     is_edit = ((ev.get("content") or {}).get("m.relates_to") or {}).get("rel_type") == "m.replace"
-                    if ev.get("type") in ("m.room.message", "m.sticker") and not is_edit:
-                        count += 1
-                        rooms.add(rid)
+                    if report and ev.get("type") in ("m.room.message", "m.sticker") and not is_edit:
+                        self.flushed[rid] = self.flushed.get(rid, 0) + 1
+                        self.flushed_quiet = self.flushed_quiet or not due
             finally:
                 self.replaying = False
-            if count and not bot_only and not room_id:
-                await self.tg.call("sendMessage", {
-                    "chat_id": TG_CHAT_ID, "disable_notification": self.quiet(),
-                    "text": f"📬 靜音期間有 {count} 則新訊息（{len(rooms)} 個聊天），已補送到各自的主題"
-                            + ("（提早載入）" if self.preloading() else "")})
-            return count
+            if report and self.flushed:
+                await self.send_flush_summary()
+
+    def keep_unsent(self, which):
+        """這次該補送的還沒送完：改成連上就送，不然遇到靜音時段又要再等一天。"""
+        if self.store.mark_due(*which):
+            self.flushed_quiet = True
+
+    async def back_online(self):
+        """斷線後先確認 Synapse 和 Telegram 都通了才重送。用查詢來試，不直接拿訊息試：
+        有時 Telegram 其實收到了、只是沒回應，直接試會一直重複貼。"""
+        try:
+            await self.mx.req("GET", "/_matrix/client/v3/account/whoami", timeout=10)
+            await self.tg.call("getChatMemberCount", {"chat_id": TG_CHAT_ID}, timeout=10, retries=1)
+        except Exception as e:  # noqa: BLE001
+            if is_outage(e):
+                return False
+            log.warning("確認連線時出錯，但有回應，當作已經連上：%s", e)
+        self.offline = False
+        log.info("恢復連線，補送斷線時留下的 %d 則", self.store.deferred_count())
+        return True
+
+    async def give_up(self, seq, room_id):
+        """沒有斷線、卻只有這一則一直送不出去：跳過它，並在 General 說一聲。連這句都送不出去，就是還在斷線。"""
+        self.failed_rounds[seq] = self.failed_rounds.get(seq, 0) + 1
+        if self.failed_rounds[seq] < GIVE_UP_ROUNDS:
+            return False
+        title = (self.store.room(room_id) or {}).get("title") or "某個聊天"
+        try:
+            await self.tg.call("sendMessage", {
+                "chat_id": TG_CHAT_ID, "disable_notification": self.quiet(),
+                "text": f"⚠️「{title}」有一則訊息一直送不進來，先跳過了，請到手機上看。"}, retries=1)
+        except TgUnavailable:
+            return False
+        except TgError as e:
+            log.warning("沒辦法說明跳過了哪一則：%s", e)
+        return True
+
+    async def send_flush_summary(self):
+        count, rooms = sum(self.flushed.values()), len(self.flushed)
+        if self.flushed_quiet:
+            text = (f"📬 靜音期間有 {count} 則新訊息（{rooms} 個聊天），已補送到各自的主題"
+                    + ("（提早載入）" if self.preloading() else ""))
+        else:
+            text = f"📬 剛剛斷線，有 {count} 則新訊息晚到（{rooms} 個聊天），已補送到各自的主題"
+        try:
+            await self.tg.call("sendMessage", {
+                "chat_id": TG_CHAT_ID, "disable_notification": self.quiet(), "text": text})
+        except TgUnavailable:
+            self.offline = True  # 訊息都送到了，只差摘要：連上後再發
+            return
+        except TgError as e:
+            log.warning("補送的摘要送不出去：%s", e)
+        self.flushed, self.flushed_quiet = {}, False
+
+    def flush_soon(self):
+        """在背景補送。已經有一個在跑就不用再開，它會把後來排進來的也一起送完。"""
+        if not self.flush_task or self.flush_task.done():
+            self.flush_task = asyncio.create_task(self.flush_deferred(due_only=self.holding()))
 
     async def deferred_loop(self):
-        """通知時段一到（或快到了），自動補送。"""
+        """通知時段一到（或快到了），自動補送。斷線時留下的，連上就補送，靜音時段也一樣（靜音送達）。"""
         while True:
             await asyncio.sleep(30)
             try:
-                if not self.holding() and self.store.deferred_count():
-                    await self.flush_deferred()
+                if not self.locked and (self.offline or self.flushed or self.store.deferred_count()):
+                    await self.flush_deferred(due_only=self.holding())
             except Exception:  # noqa: BLE001
                 log.exception("補送靜音期間的訊息失敗")
 
@@ -1383,6 +1500,18 @@ class Relay:
         return self.names[key]
 
     async def on_matrix_event(self, room_id, ev, replay=False):
+        """處理一則 Matrix 事件。斷線就先排隊，連上後照順序補送。replay：正在補送的，斷線時由 flush_deferred 留著。"""
+        try:
+            await self.forward_event(room_id, ev, replay)
+        except Exception as e:  # noqa: BLE001
+            if replay or not is_outage(e):
+                raise
+            self.offline = True
+            # 已經在送 Telegram 的就是該送的；還沒走到那一步的，照靜音時段的規則
+            self.store.add_deferred(room_id, ev, isinstance(e, TgUnavailable) or self.due_now(self.store.room(room_id)))
+            log.warning("斷線，先存著 %s，連上後補送（%s: %s）", ev.get("event_id"), type(e).__name__, e)
+
+    async def forward_event(self, room_id, ev, replay):
         etype = ev.get("type")
         sender = ev.get("sender", "")
         content = ev.get("content", {})
@@ -1419,11 +1548,13 @@ class Relay:
         if not r["is_bot"] and r["platform"] in HOLD_REQUEST_PLATFORMS and await self.is_message_request(room_id):
             await self.hold(r, ev)  # 訊息請求（IG：沒追蹤的人）：在 App 裡接受之前都默默保留
             return
-        # 群組有外人時，連管理主題（登入 QR code、帳號資訊）也先存著
-        if not replay and (not r["is_bot"] or self.locked) and (self.holding() or self.store.deferred_count()):
-            self.store.add_deferred(room_id, ev)
-            if not self.holding():
-                asyncio.create_task(self.flush_deferred())
+        # 群組有外人時，連管理主題（登入 QR code、帳號資訊）也先存著；斷線時也是
+        if not replay and (self.offline or self.store.room_deferred_count(room_id)
+                           or (not r["is_bot"] or self.locked) and (self.holding() or self.store.deferred_count())):
+            due = self.due_now(r)
+            self.store.add_deferred(room_id, ev, due)
+            if due and not self.offline:
+                self.flush_soon()
             return
 
         is_self = False
@@ -1487,9 +1618,13 @@ class Relay:
         body = content.get("body", "")
         if is_reply:  # 只有回覆才可能帶引用的舊訊息；其他以 > 開頭的是內容本身（例如 Discord 的嵌入卡片）
             body = strip_reply_fallback(body)
+        done = self.store.sent_count(ev["event_id"])  # 送到一半斷線或重啟過：已經送出的段落不重複送
         sent = []
         if msgtype in ("m.image", "m.video", "m.audio", "m.file", "m.sticker") and content.get("url"):
-            sent = await self.forward_media(r, msgtype, content, header, body, reply_params)
+            if not done:
+                sent = await self.forward_media(r, msgtype, content, header, body, reply_params)
+                for m in sent:
+                    self.store.save_msg(m["message_id"], room_id, ev["event_id"])
         else:
             if msgtype == "m.emote":
                 body = f"* {name} {body}"
@@ -1498,13 +1633,14 @@ class Relay:
             if not body.strip():
                 body = "（空白訊息）"
             for i, chunk in enumerate(html_chunks(body, TG_TEXT_LIMIT - tg_len(header))):
+                if i < done:
+                    continue
                 sent.append(await self.tg_send(r, "sendMessage", {
                     "text": (header if i == 0 else "") + chunk, "parse_mode": "HTML",
                     "reply_parameters": reply_params if i == 0 else None,
                     "link_preview_options": {"is_disabled": True},
                 }))
-        for m in sent:
-            self.store.save_msg(m["message_id"], room_id, ev["event_id"])
+                self.store.save_msg(sent[-1]["message_id"], room_id, ev["event_id"])
         if sent:
             self.store.set_shown_fp(shown_id, fp)
 
@@ -1542,6 +1678,8 @@ class Relay:
         params = {"caption": caption or None, "parse_mode": "HTML", "reply_parameters": reply_params}
         try:
             return [await self.tg_send(r, method, params, files={field: (filename, data, ctype)})]
+        except TgUnavailable:
+            raise  # 斷線：改用檔案也一樣送不出去，先留著，連上後再照原本的方式送
         except TgError as e:
             if method == "sendDocument":
                 raise
@@ -1718,6 +1856,8 @@ class Relay:
         try:
             async with self.move_lock:
                 await self.flush_deferred(room_id=r["room_id"])
+                if self.store.room_deferred_count(r["room_id"]):
+                    return  # 斷線，還沒補送完：你的訊息留在原位，也先不送已讀
                 await self.move_below(msg, r, event_id)
                 await self.mark_read(r["room_id"])
         except Exception:  # noqa: BLE001
