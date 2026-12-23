@@ -60,6 +60,7 @@ TAIWAN = timezone(timedelta(hours=8))
 NOTIFY_HOURS = os.environ.get("NOTIFY_HOURS", "").strip()   # 例如 08:00-22:00（也可以跨夜，例如 22:00-06:00）
 NOTIFY_DAYS = os.environ.get("NOTIFY_DAYS", "").strip()     # 例如 1-5（週一到週五）或 1,3,5；留空 = 每天
 # 靜音時段結束前幾分鐘就開始補送（靜音送達），通知時段一到訊息已經在主題裡；0 = 通知時段到了才補送
+# 放假日和不在 NOTIFY_DAYS 的日子也在同一個時間補送，免得越堆越多
 try:
     PRELOAD_MINUTES = max(0, int(os.environ.get("PRELOAD_MINUTES", "60").strip() or 0))
 except ValueError:
@@ -134,6 +135,15 @@ def _parse_hours(spec):
     return start, end
 
 
+def _in_notify_hours(now):
+    """只看時間在不在 NOTIFY_HOURS 裡，不管星期幾；沒設就是整天都在。格式錯誤會丟出 ValueError。"""
+    if not NOTIFY_HOURS:
+        return True
+    start, end = _parse_hours(NOTIFY_HOURS)
+    t = now.time()
+    return start <= t < end if start <= end else (t >= start or t < end)  # 跨夜時段
+
+
 def notify_now(now=None):
     """現在是不是該跳通知的時間（通知時段）。設定有誤時當作隨時通知，並記錄錯誤。"""
     if not NOTIFY_HOURS and not NOTIFY_DAYS:
@@ -142,13 +152,20 @@ def notify_now(now=None):
     try:
         if NOTIFY_DAYS and now.isoweekday() not in _parse_days(NOTIFY_DAYS):
             return False
-        if NOTIFY_HOURS:
-            start, end = _parse_hours(NOTIFY_HOURS)
-            t = now.time()
-            return start <= t < end if start <= end else (t >= start or t < end)  # 跨夜時段
+        return _in_notify_hours(now)
     except ValueError:
         log.error("NOTIFY_HOURS / NOTIFY_DAYS 格式錯誤（%r / %r），先當作隨時通知", NOTIFY_HOURS, NOTIFY_DAYS)
     return True
+
+
+def daily_preload_now(now):
+    """每天的提早補送時間：NOTIFY_HOURS 開始前的 PRELOAD_MINUTES 分鐘，不管星期幾、有沒有放假。
+    沒設 NOTIFY_HOURS 就沒有這段時間。"""
+    try:
+        return (PRELOAD_MINUTES > 0 and not _in_notify_hours(now)
+                and _in_notify_hours(now + timedelta(minutes=PRELOAD_MINUTES)))
+    except ValueError:  # NOTIFY_HOURS 格式錯誤，notify_now 會記錄
+        return False
 
 
 def bot_title(platform):
@@ -1067,9 +1084,12 @@ class Relay:
         return not self.notify_time(datetime.now(TAIWAN))
 
     def preloading(self):
-        """靜音時段快結束了（PRELOAD_MINUTES 內就進入通知時段）：提早補送，但仍是靜音送達。"""
+        """靜音時段快結束了（PRELOAD_MINUTES 內就進入通知時段）：提早補送，但仍是靜音送達。
+        放假日和不在 NOTIFY_DAYS 的日子也在同一個時間補送，免得越堆越多；按過 /mute 的那天不補。"""
+        now = datetime.now(TAIWAN)
         return (PRELOAD_MINUTES > 0 and self.quiet()
-                and self.notify_time(datetime.now(TAIWAN) + timedelta(minutes=PRELOAD_MINUTES)))
+                and (self.notify_time(now + timedelta(minutes=PRELOAD_MINUTES))
+                     or (daily_preload_now(now) and not self.muted_today())))
 
     def holding(self):
         """新訊息要不要先存起來：群組有外人，或靜音時段而且還沒到提早補送的時間。"""
@@ -1217,7 +1237,7 @@ class Relay:
         return "\n".join(lines).strip("\n")
 
     async def handle_holiday(self, msg, cmd, args):
-        """/off 日期 [備註]：那天整天放假（訊息先存著，下一個通知時段補送）；/on 日期：取消；/off 不帶日期：列出。"""
+        """/off 日期 [備註]：那天整天放假（訊息先存著，每天提早補送的時間照樣補送）；/on 日期：取消；/off 不帶日期：列出。"""
         notes = self.holiday_notes()
         if not args:
             if cmd == "/on":
@@ -1238,8 +1258,9 @@ class Relay:
             for d in new:
                 notes[d] = note or notes.get(d, "")  # 沒寫備註就保留原本的
             self.save_holidays(notes)
+            when = "每天通知時段前照樣（靜音）補送一次" if NOTIFY_HOURS and PRELOAD_MINUTES else "下一個通知時段補送"
             text = (f"🏖 放假：\n{self.fmt_holiday_list({d: notes[d] for d in new})}\n"
-                    "這幾天的訊息先存著，下一個通知時段補送。")
+                    f"這幾天的訊息先存著，{when}。")
             if past:
                 text += f"\n（{self.fmt_days(past)} 已經過了，略過）"
         else:
