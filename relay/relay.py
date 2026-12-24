@@ -22,6 +22,8 @@ from html.parser import HTMLParser
 
 import aiohttp
 
+from updates import Updates
+
 log = logging.getLogger("relay")
 
 PLATFORM_LABEL = {"fb": "FB", "ig": "IG", "line": "LINE", "discord": "Discord"}
@@ -654,6 +656,8 @@ class Relay:
         self.store = Store(DB_PATH)
         self.mx = Matrix(session, self.store)
         self.tg = Telegram(session)
+        self.updates = Updates(session)
+        self.status_tasks = set()   # 正在背景回答的 /status（留著參照，才不會做到一半被回收）
         self.names = {}       # (room_id, mxid) -> 顯示名稱
         self.last_event = {}  # room_id -> 最後收到的 event_id（回覆時送已讀）
         self.secret_prompt = set()  # bot 正在等你輸入密碼/cookie 的聊天室
@@ -1424,6 +1428,14 @@ class Relay:
         if not self.holding() and self.store.deferred_count():
             self.flush_in_background()  # 例如取消今天的假，而且現在在通知時段內
 
+    async def update_note(self):
+        """哪些 bridge 有新版。要連到外面查，查不到也不能影響登入檢查本身。"""
+        try:
+            return await self.updates.report({b: PLATFORM_LABEL[b] for b in BRIDGES})
+        except Exception as e:  # noqa: BLE001
+            log.warning("檢查 bridge 有沒有新版失敗（%s: %s）", type(e).__name__, e)
+            return "⚠️ 這次沒查到 bridge 有沒有新版"
+
     async def send_login_report(self, title):
         if self.locked:
             return await self.tg.call("sendMessage", {"chat_id": TG_CHAT_ID, "text": f"{title}\n{self.LOCK_TEXT}"})
@@ -1435,8 +1447,25 @@ class Relay:
             text += "\n🔕 今天已靜音（/unmute 恢復）"
         if n := self.store.deferred_count():
             text += f"\n📬 有 {n} 則訊息等著補送（/inbox 馬上送出）"
+        if note := await self.update_note():
+            text += f"\n\n{note}"
+        # 查新版要等好幾秒，這段時間可能有外人加入：報告裡有你的帳號名稱，送出前再看一次
         await self.tg.call("sendMessage", {"chat_id": TG_CHAT_ID, "text": f"{title}\n{text}",
-                                           "disable_notification": not problem})
+                                           "disable_notification": not problem}, guard=self.stop_if_locked)
+
+    async def answer_status(self, msg):
+        """/status：在背景查，不卡住 Telegram 的更新，有人加入群組才能馬上發現。"""
+        try:
+            await self.send_login_report("🔍 登入狀態")
+        except TgLocked:
+            await self.reply(msg, self.LOCK_TEXT)
+        except Exception as e:  # noqa: BLE001
+            log.warning("/status 失敗（%s: %s）", type(e).__name__, e)
+
+    def status_in_background(self, msg):
+        task = asyncio.create_task(self.answer_status(msg))
+        self.status_tasks.add(task)
+        task.add_done_callback(self.status_tasks.discard)
 
     async def login_check_loop(self):
         if not LOGIN_CHECK_TIME:
@@ -1796,13 +1825,13 @@ class Relay:
             if thread is None and await self.handle_mute(msg, text):
                 pass
             elif thread is None and text.split()[:1] == ["/status"]:
-                await self.send_login_report("🔍 登入狀態")
+                self.status_in_background(msg)
             elif thread is None and text.startswith("/"):
                 await self.tg.call("sendMessage", {
                     "chat_id": chat_id,
                     "text": "每個聊天對象都會是一個主題，直接在主題裡打字就會回覆過去。\n"
                             "登入：到「🤖 … 登入 / 管理」主題輸入 login。\n"
-                            "/status：檢查各平台登入狀態"
+                            "/status：檢查各平台登入狀態、bridge 有沒有新版"
                             + (f"（每天 {LOGIN_CHECK_TIME} 也會自動檢查）" if LOGIN_CHECK_TIME else "")
                             + "\n/mute：今天接下來的訊息先存著（明天到了通知時段再補送）、/unmute：恢復"
                             + "\n/inbox：馬上送出靜音期間累積的訊息"

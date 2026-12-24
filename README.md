@@ -114,11 +114,16 @@ docker compose restart fb          # 重啟某個 bridge
 # 更新所有元件（有開 LINE 的話會重新編譯 LINE，Docker 可用記憶體要先調到 8 GB）
 docker compose pull --ignore-buildable && docker compose build --pull && docker compose up -d
 
+# 只更新某個 bridge（FB 是 fb，IG 是 ig，Discord 是 discord）
+docker compose pull fb && docker compose up -d --no-deps fb
+
 # 只更新 LINE（重跑 setup.sh 不會重新編譯 LINE，要更新時才執行這行）
 docker compose build line && docker compose up -d line
 ```
 
 **每日登入檢查**：每天早上 9 點（台灣時間）relay 會檢查各平台登入狀態，結果發到 General。全部正常時是靜音訊息，需要重新登入時會跳通知並告訴你去哪個主題輸入 `login`。一天只送一次；如果 relay 在檢查時間剛好沒在跑，一小時內啟動會補送。隨時想查，在 General 輸入 `/status`。要改時間就改 `.env` 的 `LOGIN_CHECK_TIME`（留空表示不檢查），然後 `docker compose up -d relay`。
+
+**檢查 bridge 有沒有新版**：每日登入檢查和 `/status` 的最後會列出哪些 bridge 有新版，例如「FB：你的 12/18 → 最新 12/23」。前面是你現在跑的那一版編譯的時間（bridge 啟動時會自己記到 `data/versions`），後面是 GitHub 上最後一次更動的時間。只會提醒，不會自動更新，也不會因為有新版就跳通知。平台有時候會開始擋舊版（例如 2026 年 12 月的 Discord：收得到、送不出去），所以就算一切正常，也不要放著太久沒更新；反過來說，某個平台突然收不到或送不出去時，先看是不是有新版。
 
 **只在通知時段收訊息**：在 `.env` 設 `NOTIFY_HOURS`（台灣時間，例如 `08:00-22:00`，也可以跨夜）和 `NOTIFY_DAYS`（星期幾，例如 `1-5`、`1,3,5`，留空 = 每天）。這段時間以外收到的訊息**先存在 relay 裡、不送進 Telegram**，所以完全不會跳通知；通知時段一到，照順序補送到各自的主題（補送的訊息是靜音的），最後發一則「📬 靜音期間有 N 則新訊息」的摘要。登入 / 管理主題、系統警告不受影響。兩個都留空（預設）就是隨時都收。改完執行 `docker compose up -d relay`。國定假日不會自動判斷。
 
@@ -201,6 +206,7 @@ Synapse 只在本機開了 `http://localhost:8008`。可以用 [Element](https:/
 | 不小心刪掉某個主題 | 不用處理，下次那個聊天有新訊息時會自動重建 |
 | FB / IG 突然收不到訊息 | 多半是 cookie 失效或被要求重新驗證。到管理主題輸入 `login` 重新登入，並先用手機 App 確認帳號沒被鎖 |
 | LINE 登入說密碼錯誤 | 先確認可以用 Email 和密碼登入 LINE PC 版。PIN 碼要在手機 LINE 上輸入 |
+| Discord 收得到、但送不出去，出現 `40333: internal network error` | Discord 在擋舊版的 bridge。更新它：`docker compose pull discord && docker compose up -d --no-deps discord` |
 | 管理主題還沒出現 | bridge 第一次啟動比較慢，relay 每 15 秒會自動重試，等一下就會出現。可以用 `docker compose logs relay` 看進度 |
 
 ## 檔案結構
@@ -210,6 +216,7 @@ docker-compose.yml   # synapse + fb + ig + line + discord + relay
 setup.sh             # 一鍵初始化
 .env.example         # 設定範本
 relay/relay.py       # Matrix <-> Telegram 轉發程式（Python，只依賴 aiohttp）
+relay/updates.py     # 檢查 bridge 有沒有新版
 LICENSE              # MIT 授權
 data/                # 執行後產生：所有設定、資料庫、登入狀態（已加入 .gitignore，請勿上傳）
 ```
